@@ -19,9 +19,14 @@
 
 use std::time::Duration;
 
+use prost::bytes::Bytes;
 use tokio::sync::mpsc::{Sender, UnboundedSender};
 use tonic::Streaming;
-use typedb_protocol::{database, database_manager, migration::Item, transaction};
+use typedb_protocol::{
+    database, database_manager,
+    migration::{self, Item},
+    transaction,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -94,7 +99,7 @@ pub(super) enum Response {
         database: DatabaseInfo,
     },
     DatabaseImport {
-        request_sink: Sender<database_manager::import::Client>,
+        request_sink: Sender<ImportClient>,
         response_source: Streaming<database_manager::import::Server>,
     },
     DatabaseGet {
@@ -139,8 +144,39 @@ pub(super) enum Response {
 #[derive(Debug)]
 pub(super) enum DatabaseImportRequest {
     Initial { name: String, schema: String },
-    ItemPart { items: Vec<Item> },
+    ItemPart { items: Vec<Bytes> },
     Done,
+}
+
+// Wire-compatible copies of `DatabaseManager.Import.Client` and `Migration.Import.Client` that keep items encoded:
+// `repeated Item items = 1` and `repeated bytes items = 1` have the same encoding, so items read from an export file
+// can be sent without decoding and re-encoding them.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct ImportClient {
+    #[prost(message, optional, tag = "1")]
+    pub(super) client: Option<MigrationImportClient>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct MigrationImportClient {
+    #[prost(oneof = "MigrationImportClientReq", tags = "1, 2, 3")]
+    pub(super) client: Option<MigrationImportClientReq>,
+}
+
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub(super) enum MigrationImportClientReq {
+    #[prost(message, tag = "1")]
+    InitialReq(migration::import::client::InitialReq),
+    #[prost(message, tag = "2")]
+    ReqPart(EncodedReqPart),
+    #[prost(message, tag = "3")]
+    Done(migration::import::client::Done),
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub(super) struct EncodedReqPart {
+    #[prost(bytes = "bytes", repeated, tag = "1")]
+    pub(super) items: Vec<Bytes>,
 }
 
 #[derive(Debug)]

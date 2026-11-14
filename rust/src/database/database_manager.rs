@@ -196,10 +196,11 @@ impl DatabaseManager {
                     let reader = try_open_import_file(data_file_path)?;
                     let mut import_stream = server_connection.import_database(name, schema_ref.to_string()).await?;
 
+                    // items are sent as they are stored in the file, without decoding them
                     let mut item_buffer = Vec::with_capacity(ITEM_BATCH_SIZE);
                     let mut read_item_iterator = ProtoMessageIterator::<Item, _>::new(reader, data_file_path);
 
-                    while let Some(item) = read_item_iterator.next() {
+                    while let Some(item) = read_item_iterator.next_encoded() {
                         let item = item?;
                         item_buffer.push(item);
                         if item_buffer.len() >= ITEM_BATCH_SIZE {

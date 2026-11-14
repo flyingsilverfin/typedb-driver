@@ -34,7 +34,7 @@ use super::{SyncReceiver as OneshotReceiver, SyncTryRecvError as TryRecvError, o
 use crate::{
     common::{Promise, Result, box_promise, error::ConnectionError},
     connection::{
-        message::DatabaseImportRequest,
+        message::{DatabaseImportRequest, ImportClient},
         network::{
             proto::IntoProto,
             transmitter::{response_sink::ResponseSink, shutdown_guard::ShutdownGuard},
@@ -56,7 +56,7 @@ pub(crate) struct DatabaseImportTransmitter {
 impl DatabaseImportTransmitter {
     pub(in crate::connection) fn new(
         background_runtime: Arc<BackgroundRuntime>,
-        request_sink: Sender<database_manager::import::Client>,
+        request_sink: Sender<ImportClient>,
         response_source: Streaming<database_manager::import::Server>,
     ) -> Self {
         let (buffer_sink, buffer_source) = bounded_blocking(IMPORT_BUFFER_CAPACITY);
@@ -142,7 +142,7 @@ impl DatabaseImportTransmitter {
 
     async fn start_workers(
         queue_source: SyncReceiver<DatabaseImportRequest>,
-        request_sink: Sender<database_manager::import::Client>,
+        request_sink: Sender<ImportClient>,
         response_source: Streaming<database_manager::import::Server>,
         result_sink: ResponseSink<()>,
         shutdown_sink: UnboundedSender<()>,
@@ -154,7 +154,7 @@ impl DatabaseImportTransmitter {
 
     fn dispatch_loop(
         request_source: SyncReceiver<DatabaseImportRequest>,
-        request_sink: Sender<database_manager::import::Client>,
+        request_sink: Sender<ImportClient>,
         mut shutdown_signal: UnboundedReceiver<()>,
     ) {
         const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -165,8 +165,7 @@ impl DatabaseImportTransmitter {
             }
             match request_source.recv_timeout(POLL_INTERVAL) {
                 Ok(request) => {
-                    let client_req = database_manager::import::Client { client: Some(request.into_proto()) };
-                    if request_sink.blocking_send(client_req).is_err() {
+                    if request_sink.blocking_send(request.into_proto()).is_err() {
                         break;
                     }
                 }

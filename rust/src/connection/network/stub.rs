@@ -20,19 +20,20 @@
 use std::{sync::Arc, time::Duration};
 
 use futures::{FutureExt, TryFutureExt, future::BoxFuture};
+use http::uri::PathAndQuery;
 use tokio::sync::mpsc::{Sender, UnboundedSender, channel as bounded_async, unbounded_channel as unbounded_async};
 use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
-use tonic::{Response, Status, Streaming};
+use tonic::{GrpcMethod, IntoStreamingRequest, Response, Status, Streaming, client::Grpc, codec::ProstCodec};
 use tracing::debug;
 use typedb_protocol::{
-    connection, database, database_manager, migration, server, server_manager, transaction,
-    type_db_client::TypeDbClient as GRPC, user, user_manager,
+    connection, database, database_manager, server, server_manager, transaction, type_db_client::TypeDbClient as GRPC,
+    user, user_manager,
 };
 
 use super::channel::{CallCredentials, GRPCChannel};
 use crate::{
     common::{Error, Result, StdResult, error::ConnectionError},
-    connection::network::proto::TryIntoProto,
+    connection::{message::ImportClient, network::proto::TryIntoProto},
 };
 
 type TonicResult<T> = StdResult<Response<T>, Status>;
@@ -42,6 +43,7 @@ const GRPC_MAX_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub(super) struct RPCStub<Channel: GRPCChannel> {
     grpc: GRPC<Channel>,
+    import_grpc: Grpc<Channel>,
     call_credentials: Option<Arc<CallCredentials>>,
     request_timeout: Duration,
 }
@@ -53,6 +55,9 @@ impl<Channel: GRPCChannel> RPCStub<Channel> {
         request_timeout: Duration,
     ) -> Self {
         Self {
+            import_grpc: Grpc::new(channel.clone())
+                .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
+                .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE),
             grpc: GRPC::new(channel)
                 .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
                 .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE),
@@ -138,17 +143,27 @@ impl<Channel: GRPCChannel> RPCStub<Channel> {
         self.single(|this| Box::pin(this.grpc.databases_create(req.clone()))).await
     }
 
+    // The generated `databases_import` only accepts generated messages, so this makes the same call with
+    // `ImportClient`, which can carry items that are still encoded.
     pub(super) async fn databases_import(
         &mut self,
-        client: migration::import::Client,
-    ) -> Result<(Sender<database_manager::import::Client>, Streaming<database_manager::import::Server>)> {
+        initial_req: ImportClient,
+    ) -> Result<(Sender<ImportClient>, Streaming<database_manager::import::Server>)> {
         const IMPORT_REQUEST_QUEUE: usize = 32;
         self.call_with_auto_renew_token(|this| {
-            let import_req = database_manager::import::Client { client: Some(client.clone()) };
+            let initial_req = initial_req.clone();
             Box::pin(async {
                 let (sender, receiver) = bounded_async(IMPORT_REQUEST_QUEUE);
-                sender.send(import_req).await?;
-                let response = this.grpc.databases_import(ReceiverStream::new(receiver)).await?.into_inner();
+                sender.send(initial_req).await?;
+                this.import_grpc
+                    .ready()
+                    .await
+                    .map_err(|err| Status::unknown(format!("Service was not ready: {err}")))?;
+                let mut request = ReceiverStream::new(receiver).into_streaming_request();
+                request.extensions_mut().insert(GrpcMethod::new("typedb.protocol.TypeDB", "databases_import"));
+                let path = PathAndQuery::from_static("/typedb.protocol.TypeDB/databases_import");
+                let codec = ProstCodec::<ImportClient, database_manager::import::Server>::default();
+                let response = this.import_grpc.streaming(request, path, codec).await?.into_inner();
                 Ok((sender, response))
             })
         })

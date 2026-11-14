@@ -19,7 +19,7 @@
 
 use std::fmt;
 
-use typedb_protocol::migration;
+use prost::bytes::Bytes;
 
 use crate::{
     common::{Promise, Result},
@@ -37,7 +37,7 @@ impl DatabaseImportStream {
         Self { import_transmitter }
     }
 
-    pub(crate) fn send_items(&mut self, items: Vec<migration::Item>) -> Result {
+    pub(crate) fn send_items(&mut self, items: Vec<Bytes>) -> Result {
         self.import_transmitter.single(DatabaseImportRequest::ItemPart { items })
     }
 

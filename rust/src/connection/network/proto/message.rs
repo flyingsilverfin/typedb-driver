@@ -32,8 +32,9 @@ use crate::{
     common::{RequestID, Result, info::DatabaseInfo},
     connection::{
         message::{
-            AnalyzeResponse, DatabaseExportResponse, DatabaseImportRequest, QueryRequest, QueryResponse, Request,
-            Response, TransactionRequest, TransactionResponse,
+            AnalyzeResponse, DatabaseExportResponse, DatabaseImportRequest, EncodedReqPart, ImportClient,
+            MigrationImportClient, MigrationImportClientReq, QueryRequest, QueryResponse, Request, Response,
+            TransactionRequest, TransactionResponse,
         },
         server::{Server, server_version::ServerVersion},
     },
@@ -120,29 +121,16 @@ impl TryIntoProto<database_manager::create::Req> for Request {
     }
 }
 
-impl TryIntoProto<database_manager::import::Client> for Request {
-    fn try_into_proto(self) -> Result<database_manager::import::Client> {
-        match self {
-            Self::DatabaseImport(import_request) => {
-                Ok(database_manager::import::Client { client: Some(import_request.into_proto()) })
-            }
-            other => Err(InternalError::UnexpectedRequestType { request_type: format!("{other:?}") }.into()),
-        }
-    }
-}
-
-impl IntoProto<migration::import::Client> for DatabaseImportRequest {
-    fn into_proto(self) -> migration::import::Client {
+impl IntoProto<ImportClient> for DatabaseImportRequest {
+    fn into_proto(self) -> ImportClient {
         let req = match self {
             DatabaseImportRequest::Initial { name, schema } => {
-                migration::import::client::Client::InitialReq(migration::import::client::InitialReq { name, schema })
+                MigrationImportClientReq::InitialReq(migration::import::client::InitialReq { name, schema })
             }
-            DatabaseImportRequest::ItemPart { items } => {
-                migration::import::client::Client::ReqPart(migration::import::client::ReqPart { items })
-            }
-            DatabaseImportRequest::Done => migration::import::client::Client::Done(migration::import::client::Done {}),
+            DatabaseImportRequest::ItemPart { items } => MigrationImportClientReq::ReqPart(EncodedReqPart { items }),
+            DatabaseImportRequest::Done => MigrationImportClientReq::Done(migration::import::client::Done {}),
         };
-        migration::import::Client { client: Some(req) }
+        ImportClient { client: Some(MigrationImportClient { client: Some(req) }) }
     }
 }
 
@@ -592,5 +580,124 @@ impl FromProto<user::update::Res> for Response {
 impl FromProto<user::delete::Res> for Response {
     fn from_proto(_proto: user::delete::Res) -> Self {
         Self::UsersDelete
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::{Message, bytes::Bytes};
+    use typedb_protocol::{
+        database_manager,
+        migration::{self, Item},
+    };
+
+    use super::IntoProto;
+    use crate::{connection::message::DatabaseImportRequest, database::migration::ProtoMessageIterator};
+
+    // Real length-delimited `Item` frames from a TypeDB 3.14.1 export: a header, three each of attributes,
+    // entities and relations, and the trailing checksums.
+    const EXPORT_SAMPLE_HEX: &[&str] = &[
+        // header
+        "267a240a06332e31342e3112106c6f6164696e672d626173656c696e651a080801100118012001",
+        // attribute
+        "1c0a1a0a10494141414159414141414141414141411202696422021800",
+        // attribute
+        "1c0a1a0a10494141414159414141414141414141421202696422021801",
+        // attribute
+        "1c0a1a0a10494141414159414141414141414141431202696422021802",
+        // entity
+        "89011286010a10486741414141414141414152456f773d120c66697273742d656e746974791a1e0a1049414141415941",
+        "414141414145524a57120a0a026964120418d6a4441a1f0a1049414142415941414141426f326a355a120b0a01411206",
+        "18d9fce8c6061a1f0a1049414143415941414141417150356174120b0a0142120618adadfed102208ca544",
+        // entity
+        "89011286010a10486741414141414141414152456f303d120c66697273742d656e746974791a1e0a1049414141415941",
+        "414141414145524e4f120a0a026964120418cea6441a1f0a1049414142415941414141426c446a7557120b0a01411206",
+        "1896f7b8a8061a1f0a104941414341594141414141656d314263120b0a0142120618dca0edf401208da544",
+        // entity
+        "88011285010a10486741414141414141414152456f343d120c66697273742d656e746974791a1e0a1049414141415941",
+        "414141414145524a58120a0a026964120418d7a4441a1f0a1049414142415941414141424130714171120b0a01411206",
+        "18aac0ca86041a1e0a1049414143415941414141414948783930120a0a0142120518f4befc40208ea544",
+        // relation
+        "97011a94010a104877414141414141414141487853733d12076265747765656e22380a0e6265747765656e3a736f7572",
+        "636512260a1048674141414141414141414e672b343d12120a0c66697273742d656e7469747910ee873622390a0e6265",
+        "747765656e3a74617267657412270a104867414241414141414141624741513d12130a0d7365636f6e642d656e746974",
+        "791084b06c28ab8a1f",
+        // relation
+        "98011a95010a104877414141414141414141487853773d12076265747765656e22390a0e6265747765656e3a736f7572",
+        "636512270a1048674141414141414141434f5036493d12130a0c66697273742d656e7469747910a2ffb80422390a0e62",
+        "65747765656e3a74617267657412270a104867414241414141414141535141493d12130a0d7365636f6e642d656e7469",
+        "74791082804928ac8a1f",
+        // relation
+        "98011a95010a104877414141414141414141487853303d12076265747765656e22380a0e6265747765656e3a736f7572",
+        "636512260a1048674141414141414141415955714d3d12120a0c66697273742d656e7469747910a3a561223a0a0e6265",
+        "747765656e3a74617267657412280a104867414241414141414141396463733d12140a0d7365636f6e642d656e746974",
+        "7910cbebf50128ad8a1f",
+        // checksums
+        "1c82011908808ece1c10c192a147188087a70e20808ece1c2880aaea55",
+    ];
+
+    fn export_sample() -> Vec<u8> {
+        let hex = EXPORT_SAMPLE_HEX.concat();
+        (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn generated_import_client(client: migration::import::client::Client) -> Vec<u8> {
+        database_manager::import::Client { client: Some(migration::import::Client { client: Some(client) }) }
+            .encode_to_vec()
+    }
+
+    // Encodes the request for `items` both as the driver sends them, still encoded, and through the generated
+    // messages after decoding them.
+    fn assert_encoded_items_match_generated(items: Vec<Bytes>) {
+        let decoded = items.iter().map(|item| Item::decode(item.clone()).unwrap()).collect();
+        let expected =
+            generated_import_client(migration::import::client::Client::ReqPart(migration::import::client::ReqPart {
+                items: decoded,
+            }));
+        assert_eq!(DatabaseImportRequest::ItemPart { items }.into_proto().encode_to_vec(), expected);
+    }
+
+    #[test]
+    fn encoded_items_are_sent_as_the_generated_messages_would_send_them() {
+        let sample = export_sample();
+        let mut iterator = ProtoMessageIterator::<Item, _>::new(sample.as_slice(), "sample");
+        let items: Vec<Bytes> = std::iter::from_fn(|| iterator.next_encoded()).map(Result::unwrap).collect();
+        assert_eq!(items.len(), 11);
+        for batch_size in [1, 4, 250] {
+            for batch in items.chunks(batch_size) {
+                assert_encoded_items_match_generated(batch.to_vec());
+            }
+        }
+    }
+
+    #[test]
+    fn other_import_requests_are_sent_as_the_generated_messages_would_send_them() {
+        let (name, schema) = ("db".to_owned(), "define entity person;".to_owned());
+        assert_eq!(
+            DatabaseImportRequest::Initial { name: name.clone(), schema: schema.clone() }.into_proto().encode_to_vec(),
+            generated_import_client(migration::import::client::Client::InitialReq(
+                migration::import::client::InitialReq { name, schema }
+            ))
+        );
+        assert_eq!(
+            DatabaseImportRequest::Done.into_proto().encode_to_vec(),
+            generated_import_client(migration::import::client::Client::Done(migration::import::client::Done {}))
+        );
+    }
+
+    // Compares the requests for a whole export file, e.g.
+    // `--test_env=TYPEDB_DRIVER_IMPORT_SAMPLE_FILE=/path/to/data.typedb --spawn_strategy=local`
+    #[test]
+    fn encoded_items_match_generated_messages_for_sample_file() {
+        let Ok(path) = std::env::var("TYPEDB_DRIVER_IMPORT_SAMPLE_FILE") else {
+            return;
+        };
+        let reader = crate::database::migration::try_open_import_file(&path).unwrap();
+        let mut iterator = ProtoMessageIterator::<Item, _>::new(reader, &path);
+        let items: Vec<Bytes> = std::iter::from_fn(|| iterator.next_encoded()).map(Result::unwrap).collect();
+        for batch in items.chunks(250) {
+            assert_encoded_items_match_generated(batch.to_vec());
+        }
+        println!("{} items identical in {path}", items.len());
     }
 }
